@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -16,6 +17,8 @@ import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
 
 
 // Advice: always treat time as a Duration
@@ -57,18 +60,32 @@ class PaymentExternalSystemAdapterImpl(
         .publishPercentileHistogram()
         .register(meterRegistry)
 
+    private val semaphoreWaitTimer = Timer.builder("payment.semaphore.wait")
+        .tags("service", serviceName, "accountName", accountName)
+        .register(meterRegistry)
+
+    private val rateLimiterWaitTimer = Timer.builder("payment.ratelimiter.wait")
+        .tags("service", serviceName, "accountName", accountName)
+        .register(meterRegistry)
+
+    private val backoffWaitTimer = Timer.builder("payment.backoff.wait")
+        .tags("service", serviceName, "accountName", accountName)
+        .register(meterRegistry)
+
     private val minProcessingTime = requestAverageProcessingTime.toMillis() / 2
 
-    private val networkMarginMillis = requestAverageProcessingTime.toMillis() / 6
+    private val networkTimeout = Duration.ofSeconds(1)
 
-    private val perCallTimeout = requestAverageProcessingTime.toMillis() + (requestAverageProcessingTime.toMillis() / 2)
+    private val perCallTimeout = requestAverageProcessingTime.multipliedBy(4).plus(networkTimeout)
 
-    private val networkTimeout = Duration.ofMillis(minOf(requestAverageProcessingTime.toMillis(), Duration.ofSeconds(1).toMillis()))
+    private val maxEffectiveConnections = minOf(properties.parallelRequests, ceil(rateLimitPerSec * (requestAverageProcessingTime.toMillis().toDouble() / Duration.ofSeconds(1).toMillis())).toInt())
+
     private val client = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(maxEffectiveConnections, 5, TimeUnit.MINUTES))
         .connectTimeout(networkTimeout)
-        .readTimeout(Duration.ofMillis(perCallTimeout))
+        .readTimeout(perCallTimeout)
         .writeTimeout(networkTimeout)
-        .callTimeout(Duration.ofMillis(perCallTimeout + networkMarginMillis))
+        .callTimeout(perCallTimeout.plus(networkTimeout))
         .build()
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
@@ -105,16 +122,21 @@ class PaymentExternalSystemAdapterImpl(
             val transactionId = UUID.randomUUID()
             var callSucceeded = false
 
-            semaphore.acquire()
-            try {
-                rateLimiter.tickBlocking()
+            val rlStart = now()
+            rateLimiter.tickBlocking()
+            rateLimiterWaitTimer.record(now() - rlStart, TimeUnit.MILLISECONDS)
 
-                if ( now() + minProcessingTime > deadline) {
-                    logger.warn("[$accountName] Discarding payment $paymentId after rate limiter: remaining time (${deadline - now()} ms) < required ($minProcessingTime ms)")
-                    if (retryCount == 0) deadlineDroppedInitial.increment() else deadlineDroppedRetry.increment()
-                    retriesExhausted.increment()
-                    return
-                }
+            if (now() + minProcessingTime > deadline) {
+                logger.warn("[$accountName] Discarding payment $paymentId after rate limiter: remaining time (${deadline - now()} ms) < required ($minProcessingTime ms)")
+                if (retryCount == 0) deadlineDroppedInitial.increment() else deadlineDroppedRetry.increment()
+                retriesExhausted.increment()
+                return
+            }
+
+            val semStart = now()
+            semaphore.acquire()
+            semaphoreWaitTimer.record(now() - semStart, TimeUnit.MILLISECONDS)
+            try {
 
                 outgoingRequests.increment()
 
@@ -148,26 +170,26 @@ class PaymentExternalSystemAdapterImpl(
 
                         callSucceeded = body.result
                     }
+                } catch (e: Exception) {
+                    when (e) {
+                        is SocketTimeoutException, is InterruptedIOException -> {
+                            logger.warn("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId: ${e.message}")
+                            paymentESService.update(paymentId) {
+                                it.logProcessing(false, now(), transactionId, reason = "Request timeout: ${e.message}")
+                            }
+                        }
+
+                        else -> {
+                            logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
+
+                            paymentESService.update(paymentId) {
+                                it.logProcessing(false, now(), transactionId, reason = e.message)
+                            }
+                        }
+                    }
                 } finally {
                     val callDurationMillis = now() - callStart
                     paymentDurationTimer.record(Duration.ofMillis(callDurationMillis))
-                }
-            } catch (e: Exception) {
-                when (e) {
-                    is SocketTimeoutException, is InterruptedIOException -> {
-                        logger.warn("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId: ${e.message}")
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, now(), transactionId, reason = "Request timeout: ${e.message}")
-                        }
-                    }
-
-                    else -> {
-                        logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, now(), transactionId, reason = e.message)
-                        }
-                    }
                 }
             } finally {
                 semaphore.release()
@@ -196,11 +218,14 @@ class PaymentExternalSystemAdapterImpl(
                     needRetry = false
                 } else {
                     logger.info("[$accountName] Backing off for ${backoffDelay}ms before retry #$retryCount for payment $paymentId")
+                    val backoffStart = now()
                     try {
                         Thread.sleep(backoffDelay)
                     } catch (ie: InterruptedException) {
                         Thread.currentThread().interrupt()
                         return
+                    } finally {
+                        backoffWaitTimer.record(now() - backoffStart, TimeUnit.MILLISECONDS)
                     }
 
                     if (now() + minProcessingTime > deadline) {

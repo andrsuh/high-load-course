@@ -1,5 +1,7 @@
 package ru.quipy.payments.logic
 
+import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Timer
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
@@ -19,12 +21,14 @@ import java.util.*
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import kotlin.math.ceil
 
 @Service
 class OrderPayer(
     @Autowired private val paymentService: PaymentService,
     @Autowired private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
     @Autowired(required = false) private val paymentAccounts: List<PaymentExternalSystemAdapter>?,
+    @Autowired private val meterRegistry: MeterRegistry,
     @Value("\${case.rps}")
     private val testRate: Int,
     @Value("\${case.processing-time-millis}")
@@ -34,7 +38,7 @@ class OrderPayer(
     companion object {
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
 
-        private val WINDOW: Duration = Duration.ofSeconds(1)
+        private val window: Duration = Duration.ofSeconds(1)
     }
 
     private class PriorityRunnable(
@@ -83,7 +87,7 @@ class OrderPayer(
         ),
         LeakingBucketRateLimiter(
             rate = leakRate,
-            window = WINDOW,
+            window = window,
             bucketSize = leakBucketSize,
         )
     )
@@ -99,6 +103,10 @@ class OrderPayer(
         NamedThreadFactory("payment-submission-executor"),
         CallerBlockingRejectedExecutionHandler()
     )
+
+    private val executorIdleTimer: Timer = Timer.builder("executor.idle")
+        .tag("name", "payment-submission-executor")
+        .register(meterRegistry)
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = System.currentTimeMillis()
@@ -122,6 +130,7 @@ class OrderPayer(
         }
 
         paymentExecutor.execute(PriorityRunnable(deadline) {
+            executorIdleTimer.record(System.currentTimeMillis() - createdAt, TimeUnit.MILLISECONDS)
             val createdEvent = paymentESService.create {
                 it.create(
                     paymentId,
