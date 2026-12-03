@@ -40,3 +40,5 @@ build/
 ### Local monitoring ###
 /grafana/data/
 /prometheus/data/
+
+/run-payment-test.sh
