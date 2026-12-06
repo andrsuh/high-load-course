@@ -34,9 +34,9 @@ class OrderPayer(
     private lateinit var paymentService: PaymentService
 
     private val requestRateLimiter = TokenBucketRateLimiter(
-        rate = 11,
-        bucketMaxCapacity = 120,
-        window = 100,
+        rate = 1100,
+        bucketMaxCapacity = 20000,
+        window = 1000,
         timeUnit = TimeUnit.MILLISECONDS,
     )
     // LeakingBucketRateLimiter(11, Duration.ofMillis(1000), 12) // SlidingWindowRateLimiter(12, Duration.ofMillis(1000)) // TokenBucketRateLimiter(11, 11, 1, TimeUnit.SECONDS)

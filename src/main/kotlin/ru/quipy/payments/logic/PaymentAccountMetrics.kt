@@ -43,7 +43,7 @@ class PaymentAccountMetrics(
             .tags(tags.and("source", "client")).strongReference(true).register(registry)
     }
 
-    internal fun observeRequest(isRetry: Boolean, request: () -> PaymentProviderResponse): PaymentProviderResponse {
+    internal suspend fun observeRequest(isRetry: Boolean, request: suspend () -> PaymentProviderResponse): PaymentProviderResponse {
         if (inFlight.incrementAndGet() > limit) exceeded.increment()
         val startedAt = System.nanoTime()
         var outcome = "error"
@@ -57,6 +57,9 @@ class PaymentAccountMetrics(
             }
             if (response.body.result) succeeded.increment() else failed.increment()
             return response
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            outcome = "client_timeout"
+            throw e
         } catch (e: Exception) {
             if (isPaymentRequestTimeout(e)) outcome = "client_timeout"
             errors.increment()
