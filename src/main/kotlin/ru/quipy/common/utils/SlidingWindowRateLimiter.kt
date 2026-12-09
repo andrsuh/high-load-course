@@ -30,6 +30,14 @@ class SlidingWindowRateLimiter(
         waiters.isEmpty() && tryAcquire(System.nanoTime())
     }
 
+    fun millisUntilPermit(): Long = lock.withLock {
+        val now = System.nanoTime()
+        removeExpiredPermits(now)
+        if (permits.size.toLong() < rate) return@withLock 0L
+        val waitNanos = windowNanos - (now - permits.peekFirst())
+        TimeUnit.NANOSECONDS.toMillis(waitNanos - 1) + 1
+    }
+
     fun tryTickBefore(deadline: Long): Boolean {
         lock.lockInterruptibly()
         val waiter = if (prioritizeDeadline) {

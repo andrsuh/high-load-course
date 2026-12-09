@@ -1,83 +1,143 @@
 package ru.quipy.payments.logic
 
-import org.slf4j.Logger
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
-import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.*
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
-import java.util.*
-import java.util.concurrent.ArrayBlockingQueue
+import ru.quipy.payments.api.PaymentOutcome
+import java.time.Duration
+import java.util.UUID
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @Service
 class OrderPayer(
-    executorMetrics: PaymentExecutorMetrics,
+    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentService: PaymentService,
+    private val metrics: PaymentExecutorMetrics,
     @Value("\${payment.executor.threads}") threads: Int,
-    @Value("\${payment.executor.queue-capacity}") queueCapacity: Int,
-    @Value("\${payment.average-processing-time-ms:1000}") private val averageProcessingTimeMs: Long,
-    @Value("\${payment.rate-limit-per-sec:110}") private val rateLimitPerSec: Int,
+    @Value("\${payment.executor.max-threads}") maxThreads: Int,
 ) {
-
-    companion object {
-        val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
-    }
-
-    @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
-
-    @Autowired
-    private lateinit var paymentService: PaymentService
-
-    private val requestRateLimiter = TokenBucketRateLimiter(
-        rate = 1100,
-        bucketMaxCapacity = 20000,
-        window = 1000,
-        timeUnit = TimeUnit.MILLISECONDS,
-    )
-    // LeakingBucketRateLimiter(11, Duration.ofMillis(1000), 12) // SlidingWindowRateLimiter(12, Duration.ofMillis(1000)) // TokenBucketRateLimiter(11, 11, 1, TimeUnit.SECONDS)
-//    private val requestRateLimiter = CompositeRateLimiter(
-//        SlidingWindowRateLimiter(15, Duration.ofMillis(1000)),
-//        LeakingBucketRateLimiter(11, Duration.ofMillis(1000), 11)) // TokenBucketRateLimiter(11, 12, 1, TimeUnit.SECONDS) // FixedWindowRateLimiter(11, 1, TimeUnit.SECONDS) // LeakingBucketRateLimiter(11, Duration.ofMillis(1000), 11)
-        // TokenBucketRateLimiter(11, 19, 1, TimeUnit.SECONDS) // LeakingBucketRateLimiter(11, Duration.ofMillis(1000), 11)
-// SlidingWindowRateLimiter(11, Duration.ofMillis(1000))
+    private val logger = LoggerFactory.getLogger(OrderPayer::class.java)
+    private val inFlight = AtomicInteger()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val paymentExecutor = ThreadPoolExecutor(
         threads,
-        threads,
-        0L,
-        TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(queueCapacity),
+        maxThreads,
+        60L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
         NamedThreadFactory("payment-submission-executor"),
-        ThreadPoolExecutor.AbortPolicy()
+        ThreadPoolExecutor.AbortPolicy(),
     )
 
     init {
-        executorMetrics.bindTo(paymentExecutor)
+        metrics.bindTo(paymentExecutor, inFlight)
     }
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
-        val createdAt = System.currentTimeMillis()
-        if (!requestRateLimiter.tick()) {
-            logger.info("!!! incoming rate limiter")
-            throw RejectedExecutionException()
+        val createdAt = now()
+        val account = paymentService.selectAccount() ?: reject("no_account")
+        val capacity = account.admissionCapacity(deadline, createdAt)
+        if (capacity == 0) reject("deadline")
+        reserve(capacity)
+        if (!account.tryAdmit()) {
+            inFlight.decrementAndGet()
+            reject("rate")
         }
-
-        paymentExecutor.submit {
-            val createdEvent = paymentESService.create {
-                it.create(
-                    paymentId,
-                    orderId,
-                    amount
-                )
+        try {
+            paymentExecutor.execute {
+                val transactionId = UUID.randomUUID()
+                try {
+                    paymentESService.create { it.create(paymentId, orderId, amount, transactionId) }
+                } catch (e: Exception) {
+                    inFlight.decrementAndGet()
+                    metrics.finished("creation_write_error")
+                    logger.error("Failed to persist accepted payment {}", paymentId, e)
+                    return@execute
+                }
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    processAcceptedPayment(account, paymentId, transactionId, amount, createdAt, deadline)
+                }
             }
-            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+        } catch (e: RejectedExecutionException) {
+            inFlight.decrementAndGet()
+            metrics.rejected("executor")
+            throw e
         }
         return createdAt
+    }
+
+    private fun reserve(capacity: Int) {
+        while (true) {
+            val current = inFlight.get()
+            if (current >= capacity) reject("capacity")
+            if (inFlight.compareAndSet(current, current + 1)) return
+        }
+    }
+
+    private suspend fun processAcceptedPayment(
+        account: PaymentExternalSystemAdapter,
+        paymentId: UUID,
+        transactionId: UUID,
+        amount: Int,
+        createdAt: Long,
+        deadline: Long,
+    ) {
+        try {
+            val result = try {
+                account.performPayment(paymentId, transactionId, amount, deadline)
+            } catch (e: CancellationException) {
+                PaymentResult(PaymentOutcome.UNKNOWN, transactionId, "processing_cancelled")
+            } catch (e: Exception) {
+                logger.error("Unexpected payment processing failure, payment={}", paymentId, e)
+                PaymentResult(PaymentOutcome.UNKNOWN, transactionId, "processing_error")
+            }
+            withContext(NonCancellable + Dispatchers.IO) {
+                try {
+                    paymentESService.update(paymentId) {
+                        it.logProcessing(
+                            result.outcome, now(), result.transactionId, result.reason,
+                            sentAt = result.sentAt,
+                            timeBeforeSend = result.sentAt?.let { time ->
+                                Duration.ofMillis((time - createdAt).coerceAtLeast(0))
+                            },
+                        )
+                    }
+                    metrics.finished(result.reason)
+                } catch (e: Exception) {
+                    metrics.finished("result_write_error")
+                    logger.error("Failed to persist payment result, payment={}, outcome={}", paymentId, result.outcome, e)
+                }
+            }
+        } finally {
+            inFlight.decrementAndGet()
+        }
+    }
+
+    private fun reject(reason: String): Nothing {
+        metrics.rejected(reason)
+        throw RejectedExecutionException(reason)
+    }
+
+    @PreDestroy
+    fun stop() {
+        paymentExecutor.shutdown()
+        scope.cancel()
     }
 }

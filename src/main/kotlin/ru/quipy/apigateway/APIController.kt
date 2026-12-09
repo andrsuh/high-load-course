@@ -74,9 +74,11 @@ class APIController(
             orderPayer.processPayment(orderId, order.price, paymentId, deadline)
         } catch (e: RejectedExecutionException) {
             rejectedPayments.increment()
-            logger.warn("Payment admission rejected; returning HTTP 429")
+            logger.debug("Payment admission rejected, order={}, reason={}", orderId, e.message)
+            // Bombardier assigns this value directly to its epoch-millisecond slowDownTill.
+            val retryAt = System.currentTimeMillis() + 100L
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
-                .header(HttpHeaders.RETRY_AFTER, deadline.toString())
+                .header(HttpHeaders.RETRY_AFTER, retryAt.toString())
                 .build<Void>()
         }
 

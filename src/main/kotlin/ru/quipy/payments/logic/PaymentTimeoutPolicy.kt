@@ -1,19 +1,13 @@
 package ru.quipy.payments.logic
 
-import java.io.InterruptedIOException
-import java.net.SocketTimeoutException
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 
-data class PaymentTimeoutPolicy(val serverMillis: Long, val callMillis: Long) {
-    init {
-        require(serverMillis > 0 && callMillis > serverMillis) { "Call timeout must exceed the positive server timeout" }
-    }
+internal class PaymentTimeoutPolicy(averageProcessingTime: Duration) {
+    val maxRequestTimeout: Duration = averageProcessingTime.multipliedBy(2)
 
-    val providerTimeout: String = Duration.ofMillis(serverMillis).toString()
-    val maxAttempts = 4
-
-
-    fun latestStart(deadline: Long): Long = deadline - callMillis - 200
+    fun providerTimeout(remainingMillis: Long): Duration =
+        minOf(maxRequestTimeout, Duration.ofMillis(remainingMillis))
 }
 
 internal data class PaymentProviderResponse(val body: ExternalSysResponse, val status: Int) {
@@ -22,4 +16,4 @@ internal data class PaymentProviderResponse(val body: ExternalSysResponse, val s
 }
 
 internal fun isPaymentRequestTimeout(error: Exception): Boolean =
-    error is SocketTimeoutException || (error is InterruptedIOException && error.message == "timeout")
+    error is HttpTimeoutException

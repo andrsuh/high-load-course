@@ -15,6 +15,7 @@ class PaymentCreatedEvent(
     val orderId: UUID,
     val amount: Int,
     createdAt: Long = System.currentTimeMillis(),
+    val firstTransactionId: UUID? = null,
 ) : Event<PaymentAggregate>(
     name = PAYMENT_CREATED_EVENT,
     createdAt = createdAt,
@@ -34,6 +35,8 @@ class PaymentSubmittedEvent(
     createdAt = createdAt,
 )
 
+enum class PaymentOutcome { SUCCESS, FAILED, UNKNOWN }
+
 @DomainEvent(name = PAYMENT_PROCESSED_EVENT)
 class PaymentProcessedEvent(
     val paymentId: UUID,
@@ -46,6 +49,7 @@ class PaymentProcessedEvent(
     val reason: String?,
     val spentInQueueDuration: Duration,
     createdAt: Long = System.currentTimeMillis(),
+    val outcome: PaymentOutcome = if (success) PaymentOutcome.SUCCESS else PaymentOutcome.FAILED,
 ) : Event<PaymentAggregate>(
     name = PAYMENT_PROCESSED_EVENT,
     createdAt = createdAt,

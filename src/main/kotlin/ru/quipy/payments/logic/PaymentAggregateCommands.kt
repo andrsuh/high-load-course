@@ -1,36 +1,35 @@
 package ru.quipy.payments.logic
 
 import ru.quipy.payments.api.PaymentCreatedEvent
+import ru.quipy.payments.api.PaymentOutcome
 import ru.quipy.payments.api.PaymentProcessedEvent
-import ru.quipy.payments.api.PaymentSubmittedEvent
 import java.time.Duration
 import java.util.*
 
 
-fun PaymentAggregateState.create(id: UUID, orderId: UUID, amount: Int): PaymentCreatedEvent {
+fun PaymentAggregateState.create(id: UUID, orderId: UUID, amount: Int, firstTransactionId: UUID): PaymentCreatedEvent {
     return PaymentCreatedEvent(
         paymentId = id,
         orderId = orderId,
         amount = amount,
-    )
-}
-
-fun PaymentAggregateState.logSubmission(success: Boolean, transactionId: UUID, startedAt: Long, spentInQueueDuration: Duration): PaymentSubmittedEvent {
-    return PaymentSubmittedEvent(
-        this.getId(), success, this.orderId, transactionId, startedAt, spentInQueueDuration
+        firstTransactionId = firstTransactionId,
     )
 }
 
 fun PaymentAggregateState.logProcessing(
-    success: Boolean,
+    outcome: PaymentOutcome,
     processedAt: Long,
     transactionId: UUID? = null,
-    reason: String? = null
+    reason: String? = null,
+    sentAt: Long? = null,
+    timeBeforeSend: Duration? = null,
 ): PaymentProcessedEvent {
-    val submittedAt = this.submissions[transactionId ?: UUID.randomUUID()]?.timeStarted ?: 0
-    val spentInQueueDuration = this.submissions[transactionId ?: UUID.randomUUID()]?.spentInQueue ?: Duration.ofMillis(0)
+    val submission = transactionId?.let(submissions::get)
+    val submittedAt = submission?.timeStarted ?: sentAt ?: 0
+    val spentInQueueDuration = submission?.spentInQueue ?: timeBeforeSend ?: Duration.ZERO
 
     return PaymentProcessedEvent(
-        this.getId(), success, this.orderId, submittedAt, processedAt, this.amount!!, transactionId, reason, spentInQueueDuration
+        this.getId(), outcome == PaymentOutcome.SUCCESS, this.orderId, submittedAt, processedAt,
+        this.amount!!, transactionId, reason, spentInQueueDuration, outcome = outcome,
     )
 }
