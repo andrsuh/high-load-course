@@ -27,7 +27,7 @@ internal class PaymentAccountMetrics(
     private val responseTime = Timer.builder("payments.provider.response.duration")
         .description("Time from HTTP submission until the attempt finishes")
         .tags(tags).publishPercentiles(0.5, 0.95, 0.99).register(registry)
-    private val durations = listOf("success", "failure", "client_timeout", "provider_timeout", "error").associateWith { outcome ->
+    private val durations = listOf("success", "failure", "client_timeout", "provider_timeout", "error", "not_sent").associateWith { outcome ->
         Timer.builder("payments.provider.request.duration")
             .description("Payment attempt duration through response decoding")
             .tags(tags.and("outcome", outcome))
@@ -58,13 +58,17 @@ internal class PaymentAccountMetrics(
 
     fun recordResponseTime(nanos: Long) = responseTime.record(nanos, TimeUnit.NANOSECONDS)
 
-    internal suspend fun observeRequest(isRetry: Boolean, request: suspend () -> PaymentProviderResponse): PaymentProviderResponse {
+    internal suspend fun observeRequest(isRetry: Boolean, request: suspend () -> PaymentProviderResponse?): PaymentProviderResponse? {
         if (inFlight.incrementAndGet() > limit) exceeded.increment()
         val startedAt = System.nanoTime()
         var outcome = "error"
         try {
             if (isRetry) retries.increment()
             val response = request()
+            if (response == null) {
+                outcome = "not_sent"
+                return null
+            }
             outcome = when {
                 response.body.result -> "success"
                 response.isTimeout -> "provider_timeout"
