@@ -30,10 +30,9 @@ class IncomingPaymentTest {
         `when`(repository.findById(orderId)).thenReturn(order)
         val controller = APIController()
         ReflectionTestUtils.setField(controller, "orderRepository", repository)
-        ReflectionTestUtils.setField(controller, "orderPayer", payer)
-        ReflectionTestUtils.setField(controller, "incomingPaymentLimiter", limiter)
+        ReflectionTestUtils.setField(controller, "paymentIntake", SinglePaymentIntake(limiter, payer))
 
-        val response = controller.payOrder(orderId, deadline)
+        val response = controller.payOrder(orderId, deadline).join()
 
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, response.statusCode)
         assertEquals("1", response.headers.getFirst("Retry-After"))
@@ -54,11 +53,10 @@ class IncomingPaymentTest {
         `when`(repository.findById(orderId)).thenReturn(order)
         val controller = APIController()
         ReflectionTestUtils.setField(controller, "orderRepository", repository)
-        ReflectionTestUtils.setField(controller, "orderPayer", payer)
-        ReflectionTestUtils.setField(controller, "incomingPaymentLimiter", limiter)
+        ReflectionTestUtils.setField(controller, "paymentIntake", SinglePaymentIntake(limiter, payer))
 
         val deadline = now() + 13_000
-        val response = controller.payOrder(orderId, deadline)
+        val response = controller.payOrder(orderId, deadline).join()
 
         assertEquals(HttpStatus.OK, response.statusCode)
         assertNotNull(response.body?.transactionId)
@@ -88,10 +86,9 @@ class IncomingPaymentTest {
         `when`(repository.findById(orderId)).thenReturn(order)
         val controller = APIController()
         ReflectionTestUtils.setField(controller, "orderRepository", repository)
-        ReflectionTestUtils.setField(controller, "orderPayer", payer)
-        ReflectionTestUtils.setField(controller, "incomingPaymentLimiter", limiter)
+        ReflectionTestUtils.setField(controller, "paymentIntake", SinglePaymentIntake(limiter, payer))
 
-        val response = controller.payOrder(orderId, at + 19_000)
+        val response = controller.payOrder(orderId, at + 19_000).join()
 
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, response.statusCode)
         verify(repository).findById(orderId)

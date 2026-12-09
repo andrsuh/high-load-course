@@ -8,8 +8,9 @@ import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.*
 import ru.quipy.orders.repository.OrderRepository
-import ru.quipy.payments.logic.IncomingPaymentLimiter
-import ru.quipy.payments.logic.OrderPayer
+import org.springframework.beans.factory.annotation.Value
+import ru.quipy.payments.logic.PaymentIntake
+import java.util.concurrent.CompletableFuture
 import java.util.*
 
 @RestController
@@ -21,10 +22,10 @@ class APIController {
     private lateinit var orderRepository: OrderRepository
 
     @Autowired
-    private lateinit var orderPayer: OrderPayer
+    private lateinit var paymentIntake: PaymentIntake
 
-    @Autowired
-    private lateinit var incomingPaymentLimiter: IncomingPaymentLimiter
+    @Value("\${payment.ingress.retry-after-seconds:1}")
+    private var retryAfterSeconds: Long = 1
 
     @PostMapping("/users")
     fun createUser(@RequestBody req: CreateUserRequest): User {
@@ -62,19 +63,19 @@ class APIController {
     }
 
     @PostMapping("/orders/{orderId}/payment")
-    fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): ResponseEntity<PaymentSubmissionDto> {
+    fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): CompletableFuture<ResponseEntity<PaymentSubmissionDto>> {
         val order = orderRepository.findById(orderId)
             ?: throw IllegalArgumentException("No such order $orderId")
-        if (!incomingPaymentLimiter.tryAcquire(deadline, order.timeCreated)) {
-            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
-                .header(HttpHeaders.RETRY_AFTER, incomingPaymentLimiter.retryAfterSeconds.toString())
-                .build()
-        }
         val paymentId = UUID.randomUUID()
-        orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
-
-        val createdAt = orderPayer.processPayment(orderId, order.price, paymentId, deadline)
-        return ResponseEntity.ok(PaymentSubmissionDto(createdAt, paymentId))
+        val accepted = paymentIntake.submit(order, paymentId, deadline)
+            ?: return CompletableFuture.completedFuture(
+                ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .header(HttpHeaders.RETRY_AFTER, retryAfterSeconds.toString()).build()
+            )
+        return accepted.thenApply { timestamp ->
+            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+            ResponseEntity.ok(PaymentSubmissionDto(timestamp, paymentId))
+        }
     }
 
     class PaymentSubmissionDto(

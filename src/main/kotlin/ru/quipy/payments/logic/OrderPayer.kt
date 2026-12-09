@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression
 import jakarta.annotation.PostConstruct
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Gauge
@@ -20,6 +21,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 @Service
+@ConditionalOnExpression("'\${payment.accounts}' != 'acc-12'")
 class OrderPayer(
     @param:Value("\${payment.executor.workers:16}") private val workers: Int,
     @param:Value("\${payment.executor.queue-capacity:256}") private val queueCapacity: Int,
