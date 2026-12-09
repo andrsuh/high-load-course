@@ -41,9 +41,6 @@ class PaymentAccountsConfig {
     @Value("\${payment.provider.max-concurrent-calls}")
     var maxConcurrentCalls: Int = 0
 
-    @Value("\${payment.provider.bulk-enabled}")
-    var bulkEnabled: Boolean = false
-
     @Bean
     fun accountAdapters(meterRegistry: MeterRegistry): List<PaymentExternalSystemAdapter> {
         require(maxConcurrentCalls > 0) { "Payment HTTP concurrency must be positive" }
@@ -70,7 +67,6 @@ class PaymentAccountsConfig {
                     token,
                     meterRegistry,
                     maxConcurrentCalls,
-                    bulkEnabled,
                 )
             }
     }

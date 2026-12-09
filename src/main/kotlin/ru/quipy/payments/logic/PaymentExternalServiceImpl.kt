@@ -37,7 +37,6 @@ class PaymentExternalSystemAdapterImpl(
     token: String,
     meterRegistry: MeterRegistry,
     maxConcurrentCalls: Int,
-    bulkEnabled: Boolean = false,
 ) : PaymentExternalSystemAdapter {
     companion object {
         private val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapterImpl::class.java)
@@ -63,20 +62,6 @@ class PaymentExternalSystemAdapterImpl(
     )
     private val activeCalls = ConcurrentHashMap.newKeySet<CompletableFuture<HttpResponse<String>>>()
     private val closed = AtomicBoolean()
-    private val bulkDispatcher = if (bulkEnabled) {
-        PaymentBulkDispatcher(
-            account,
-            "http://$paymentProviderHostPort/external/process/bulk?token=${encode(token)}",
-            timeoutPolicy,
-            mapper,
-            requestMetrics,
-            meterRegistry,
-            concurrencyLimit,
-            ::executeWithinTimeout,
-        )
-    } else {
-        null
-    }
 
     override fun admissionCapacity(deadline: Long, now: Long): Int =
         ((deadline - now - account.averageProcessingTime.toMillis()) * throughputPerMillis)
@@ -127,40 +112,26 @@ class PaymentExternalSystemAdapterImpl(
             val remainingMillis = deadline - now()
             if (remainingMillis <= 0) return null
             val timeout = timeoutPolicy.providerTimeout(remainingMillis)
-            val bulk = bulkDispatcher
-            val request = if (bulk == null) {
-                val uri = URI.create("$endpoint&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$timeout")
-                HttpRequest.newBuilder(uri)
-                    .timeout(timeout)
-                    .POST(HttpRequest.BodyPublishers.noBody())
-                    .build()
-            } else {
-                null
-            }
-            var sentAt = now()
-            var startedAt = System.nanoTime()
-            var submitted = request != null
-            if (submitted) accountMetrics.recordAdmissionWait(startedAt - queuedAt)
+            val uri = URI.create("$endpoint&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$timeout")
+            val request = HttpRequest.newBuilder(uri)
+                .timeout(timeout)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build()
+
+            val sentAt = now()
+            val startedAt = System.nanoTime()
+            accountMetrics.recordAdmissionWait(startedAt - queuedAt)
             try {
                 val response = accountMetrics.observeRequest(isRetry) {
-                    if (bulk != null) {
-                        val payment = PaymentBulkDispatcher.Payment(transactionId, paymentId, amount)
-                        val reply = bulk.submit(payment, deadline) ?: return@observeRequest null
-                        sentAt = reply.sentAt
-                        startedAt = reply.startedAtNanos
-                        submitted = true
-                        accountMetrics.recordAdmissionWait(startedAt - queuedAt)
-                        reply.response.getOrThrow()
-                    } else {
-                        requestMetrics.paymentOutgoing.increment()
-                        val raw = executeWithinTimeout(checkNotNull(request), timeout)
-                        val body = mapper.readValue(raw.body(), ExternalSysResponse::class.java)
-                        if (body.transactionId != transactionId.toString() || body.paymentId != paymentId.toString()) {
-                            throw IOException("Provider response identifiers do not match")
-                        }
-                        PaymentProviderResponse(body, raw.statusCode())
+                    requestMetrics.paymentOutgoing.increment()
+                    val raw = withTimeoutOrNull(timeout.toMillis()) { execute(request) }
+                        ?: throw HttpTimeoutException("Payment request timed out")
+                    val body = mapper.readValue(raw.body(), ExternalSysResponse::class.java)
+                    if (body.transactionId != transactionId.toString() || body.paymentId != paymentId.toString()) {
+                        throw IOException("Provider response identifiers do not match")
                     }
-                } ?: return null
+                    PaymentProviderResponse(body, raw.statusCode())
+                }
                 val reason = when {
                     response.status in 200..299 && response.body.result -> "success"
                     response.status >= 500 -> "response_unknown"
@@ -185,19 +156,13 @@ class PaymentExternalSystemAdapterImpl(
                 logger.debug("Payment request failed, payment={}, txId={}, reason={}", paymentId, transactionId, reason, e)
                 return PaymentResult(PaymentOutcome.UNKNOWN, transactionId, reason, sentAt)
             } finally {
-                if (submitted) {
-                    requestMetrics.served.increment()
-                    accountMetrics.recordResponseTime(System.nanoTime() - startedAt)
-                }
+                requestMetrics.served.increment()
+                accountMetrics.recordResponseTime(System.nanoTime() - startedAt)
             }
         } finally {
             if (acquired) concurrentRequests.release()
         }
     }
-
-    private suspend fun executeWithinTimeout(request: HttpRequest, timeout: Duration): HttpResponse<String> =
-        withTimeoutOrNull(timeout.toMillis()) { execute(request) }
-            ?: throw HttpTimeoutException("Payment request timed out")
 
     private suspend fun execute(request: HttpRequest): HttpResponse<String> =
         suspendCancellableCoroutine { continuation ->
@@ -218,7 +183,6 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun close() {
         closed.set(true)
-        bulkDispatcher?.close()
         activeCalls.forEach { it.cancel(true) }
     }
 
