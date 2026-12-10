@@ -14,7 +14,6 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.CannotCreateTransactionException
 import ru.quipy.apigateway.APIController.Order
 import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.exceptions.DuplicateEventIdException
 import ru.quipy.domain.EventRecord
 import ru.quipy.payments.logic.PaymentMetrics.Outcome
 import java.util.UUID
@@ -43,6 +42,7 @@ internal class BulkPaymentIntake(
     private val concurrency = minOf(workers, account.parallelRequests / batchSize)
     // One permit per payment, across the input queue and batches waiting for a worker.
     private val pending = Semaphore(capacity)
+    private val writers = Executors.newFixedThreadPool(minOf(4, workers), NamedThreadFactory("payment-intake-db"))
     private val workersPool = ThreadPoolExecutor(concurrency, concurrency, 0, TimeUnit.MILLISECONDS,
         LinkedBlockingQueue(capacity), NamedThreadFactory("payment-bulk"))
     private val collector = NamedThreadFactory("payment-batch-collector").newThread(::collect)
@@ -80,22 +80,26 @@ internal class BulkPaymentIntake(
                 if (batch.size == batchSize || !accepting) break
                 batch.add(queue.poll(end - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break)
             }
+            writers.execute { acknowledge(batch) }
+        }
+    }
+
+    private fun acknowledge(batch: List<BatchPayment>) {
+        try {
+            journal.create(batch)
+        } catch (e: Exception) {
+            pending.release(batch.size)
+            batch.forEach { it.accepted.completeExceptionally(e) }
+            logger.error("Could not persist incoming payments", e)
+            return
+        }
+        batch.forEach { it.accepted.complete(it.createdAt) }
+        workersPool.execute {
+            pending.release(batch.size)
             try {
-                journal.create(batch)
+                process(batch)
             } catch (e: Exception) {
-                pending.release(batch.size)
-                batch.forEach { it.accepted.completeExceptionally(e) }
-                logger.error("Could not persist incoming payments", e)
-                continue
-            }
-            batch.forEach { it.accepted.complete(it.createdAt) }
-            workersPool.execute {
-                pending.release(batch.size)
-                try {
-                    process(batch)
-                } catch (e: Exception) {
-                    logger.error("Could not process payment batch", e)
-                }
+                logger.error("Could not process payment batch", e)
             }
         }
     }
@@ -118,11 +122,7 @@ internal class BulkPaymentIntake(
     private fun persist(records: List<EventRecord>) {
         while (true) {
             try {
-                try {
-                    journal.append(records)
-                } catch (e: DuplicateEventIdException) {
-                    if (!journal.alreadyStored(records)) throw e
-                }
+                journal.append(records)
                 return
             } catch (e: Exception) {
                 if (e !is TransientDataAccessException && e !is RecoverableDataAccessException &&
@@ -137,6 +137,8 @@ internal class BulkPaymentIntake(
     fun shutdown() {
         synchronized(this) { accepting = false }
         collector.join()
+        writers.shutdown()
+        writers.awaitTermination(60, TimeUnit.SECONDS)
         workersPool.shutdown()
         workersPool.awaitTermination(65, TimeUnit.SECONDS)
     }

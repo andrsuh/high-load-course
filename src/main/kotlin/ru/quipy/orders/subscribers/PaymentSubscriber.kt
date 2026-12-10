@@ -28,6 +28,7 @@ class PaymentSubscriber {
 
     @PostConstruct
     fun init() {
+        if (!logger.isTraceEnabled) return
         subscriptionsManager.createSubscriber(
             PaymentAggregate::class,
             "orders:payment-subscriber",
