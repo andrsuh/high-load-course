@@ -12,6 +12,7 @@ import ru.quipy.payments.logic.PaymentMetrics.Outcome
 import java.net.InetSocketAddress
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -66,10 +67,37 @@ class BulkPaymentTest {
     }
 
     @Test
+    fun `a slow provider does not delay acknowledgment of the next durable payment`() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val provider = mock(BulkPaymentProvider::class.java)
+        doAnswer { call ->
+            val batch = call.getArgument<List<BatchPayment>>(0)
+            started.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            batch.associateWith { PaymentResult(Outcome.SUCCESS) }
+        }.`when`(provider).send(anyList())
+        val journal = mock(PaymentBatchJournal::class.java)
+        val intake = BulkPaymentIntake(provider, journal, metrics, registry, account, 1, 1, 1, 10)
+        val order = Order(UUID.randomUUID(), UUID.randomUUID(), now(), OrderStatus.COLLECTING, 100)
+        intake.start()
+        try {
+            requireNotNull(intake.submit(order, UUID.randomUUID(), now() + 10_000)).get(3, TimeUnit.SECONDS)
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            requireNotNull(intake.submit(order, UUID.randomUUID(), now() + 10_000)).get(3, TimeUnit.SECONDS)
+            assertNull(intake.submit(order, UUID.randomUUID(), now() + 10_000))
+            verify(journal, times(2)).create(anyList())
+        } finally {
+            release.countDown()
+            intake.shutdown()
+        }
+    }
+
+    @Test
     fun `full intake and failed storage do not acknowledge a payment or contact the provider`() {
         val provider = mock(BulkPaymentProvider::class.java)
         val journal = mock(PaymentBatchJournal::class.java)
-        doThrow(IllegalStateException("storage unavailable")).`when`(journal).submit(anyList(), anyLong())
+        doThrow(IllegalStateException("storage unavailable")).`when`(journal).create(anyList())
         val intake = BulkPaymentIntake(provider, journal, metrics, registry, account, 1, 1, 2, 10)
         val order = Order(UUID.randomUUID(), UUID.randomUUID(), now(), OrderStatus.COLLECTING, 100)
         val accepted = requireNotNull(intake.submit(order, UUID.randomUUID(), now() + 5000))

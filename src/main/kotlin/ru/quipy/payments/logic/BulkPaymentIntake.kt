@@ -7,11 +7,11 @@ import jakarta.annotation.PreDestroy
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
-import org.springframework.dao.DataAccessException
-import org.springframework.http.HttpStatus
+import org.springframework.dao.DataAccessResourceFailureException
+import org.springframework.dao.RecoverableDataAccessException
+import org.springframework.dao.TransientDataAccessException
 import org.springframework.stereotype.Service
 import org.springframework.transaction.CannotCreateTransactionException
-import org.springframework.web.server.ResponseStatusException
 import ru.quipy.apigateway.APIController.Order
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.exceptions.DuplicateEventIdException
@@ -41,15 +41,17 @@ internal class BulkPaymentIntake(
     private val queue = ArrayBlockingQueue<BatchPayment>(capacity)
     private val batchSize = minOf(maxBatchSize, account.parallelRequests)
     private val concurrency = minOf(workers, account.parallelRequests / batchSize)
-    private val slots = Semaphore(concurrency)
-    private val workersPool = Executors.newFixedThreadPool(concurrency, NamedThreadFactory("payment-bulk"))
+    // One permit per payment, across the input queue and batches waiting for a worker.
+    private val pending = Semaphore(capacity)
+    private val workersPool = ThreadPoolExecutor(concurrency, concurrency, 0, TimeUnit.MILLISECONDS,
+        LinkedBlockingQueue(capacity), NamedThreadFactory("payment-bulk"))
     private val collector = NamedThreadFactory("payment-batch-collector").newThread(::collect)
     @Volatile private var accepting = true
 
     init {
-        Gauge.builder("payment.queue.size", queue) { it.size.toDouble() }.tag("service", metrics.serviceName).register(registry)
+        Gauge.builder("payment.queue.size", pending) { (capacity - it.availablePermits()).toDouble() }.tag("service", metrics.serviceName).register(registry)
         Gauge.builder("payment.queue.capacity", queue) { capacity.toDouble() }.tag("service", metrics.serviceName).register(registry)
-        Gauge.builder("payment.active.workers", slots) { (concurrency - it.availablePermits()).toDouble() }
+        Gauge.builder("payment.active.workers", workersPool) { it.activeCount.toDouble() }
             .tag("service", metrics.serviceName).register(registry)
     }
 
@@ -59,9 +61,10 @@ internal class BulkPaymentIntake(
     @Synchronized
     override fun submit(order: Order, paymentId: UUID, deadline: Long): CompletableFuture<Long>? {
         val payment = BatchPayment(order.id, paymentId, order.price, deadline)
-        val accepted = accepting && deadline > payment.createdAt && queue.offer(payment)
+        val accepted = accepting && deadline > payment.createdAt && pending.tryAcquire()
         metrics.incomingDecision(accepted)
         if (!accepted) return null
+        queue.add(payment)
         metrics.received()
         return payment.accepted
     }
@@ -77,15 +80,21 @@ internal class BulkPaymentIntake(
                 if (batch.size == batchSize || !accepting) break
                 batch.add(queue.poll(end - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break)
             }
-            slots.acquire()
+            try {
+                journal.create(batch)
+            } catch (e: Exception) {
+                pending.release(batch.size)
+                batch.forEach { it.accepted.completeExceptionally(e) }
+                logger.error("Could not persist incoming payments", e)
+                continue
+            }
+            batch.forEach { it.accepted.complete(it.createdAt) }
             workersPool.execute {
+                pending.release(batch.size)
                 try {
                     process(batch)
                 } catch (e: Exception) {
-                    batch.forEach { it.accepted.completeExceptionally(e) }
                     logger.error("Could not process payment batch", e)
-                } finally {
-                    slots.release()
                 }
             }
         }
@@ -93,39 +102,32 @@ internal class BulkPaymentIntake(
 
     private fun process(batch: List<BatchPayment>) {
         val at = now()
-        val (live, expired) = batch.partition { it.deadline > at }
-        expired.forEach {
-            it.accepted.completeExceptionally(ResponseStatusException(HttpStatus.REQUEST_TIMEOUT, "Payment deadline expired"))
-            metrics.completed(Outcome.DEADLINE)
-        }
-        if (live.isEmpty()) return
-
-        journal.submit(live, at)
-        live.forEach { it.accepted.complete(it.createdAt) }
+        persist(journal.submissionRecords(batch, at))
         val results = try {
-            provider.send(live)
+            provider.send(batch)
         } catch (e: Exception) {
             logger.error("Payment provider call failed", e)
-            live.associateWith { PaymentResult(Outcome.INTERNAL_ERROR, e.javaClass.simpleName) }
+            batch.associateWith { PaymentResult(Outcome.INTERNAL_ERROR, e.javaClass.simpleName) }
         }
-        storeResults(journal.resultRecords(results, at, now()))
+        persist(journal.resultRecords(results, at, now()))
         results.values.forEach { metrics.completed(it.outcome) }
     }
 
     // A lost database acknowledgement can be retried with these exact records.
     // The provider call must never be repeated to repair a journal write.
-    private fun storeResults(records: List<EventRecord>) {
+    private fun persist(records: List<EventRecord>) {
         while (true) {
             try {
                 try {
-                    journal.finish(records)
+                    journal.append(records)
                 } catch (e: DuplicateEventIdException) {
                     if (!journal.alreadyStored(records)) throw e
                 }
                 return
             } catch (e: Exception) {
-                if (e !is DataAccessException && e !is CannotCreateTransactionException) throw e
-                logger.warn("Retrying payment result storage for {} payments", records.size, e)
+                if (e !is TransientDataAccessException && e !is RecoverableDataAccessException &&
+                    e !is DataAccessResourceFailureException && e !is CannotCreateTransactionException) throw e
+                logger.warn("Retrying journal write for {} payments", records.size, e)
                 Thread.sleep(1000)
             }
         }

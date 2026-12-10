@@ -31,15 +31,15 @@ internal class PaymentBatchJournal(private val store: EventStore, private val ma
     // Each fresh aggregate has one owner and one provider attempt in the bulk protocol.
     // Keep the same record IDs, versions and payloads used by the single-payment writer.
     @Transactional
-    fun submit(batch: List<BatchPayment>, submittedAt: Long) {
-        val records = batch.flatMap { p ->
-            listOf(
-                record(p, 1, PaymentCreatedEvent(p.paymentId, p.orderId, p.amount, p.createdAt)),
-                record(p, 2, PaymentSubmittedEvent(p.paymentId, true, p.orderId, p.transactionId,
-                    submittedAt, Duration.ofMillis(submittedAt - p.createdAt), submittedAt))
-            )
-        }
-        store.insertEventRecords(PAYMENT_TABLE, records)
+    fun create(batch: List<BatchPayment>) {
+        store.insertEventRecords(PAYMENT_TABLE, batch.map { p ->
+            record(p, 1, PaymentCreatedEvent(p.paymentId, p.orderId, p.amount, p.createdAt))
+        })
+    }
+
+    fun submissionRecords(batch: List<BatchPayment>, submittedAt: Long) = batch.map { p ->
+        record(p, 2, PaymentSubmittedEvent(p.paymentId, p.deadline > submittedAt, p.orderId, p.transactionId,
+            submittedAt, Duration.ofMillis(submittedAt - p.createdAt), submittedAt))
     }
 
     fun resultRecords(results: Map<BatchPayment, PaymentResult>, submittedAt: Long, finishedAt: Long) =
@@ -49,10 +49,10 @@ internal class PaymentBatchJournal(private val store: EventStore, private val ma
         }
 
     @Transactional
-    fun finish(records: List<EventRecord>) = store.insertEventRecords(PAYMENT_TABLE, records)
+    fun append(records: List<EventRecord>) = store.insertEventRecords(PAYMENT_TABLE, records)
 
     fun alreadyStored(records: List<EventRecord>) = records.all { record ->
-        store.findEventRecordsWithAggregateVersionGraterThan(PAYMENT_TABLE, record.aggregateId, 2)
+        store.findEventRecordsWithAggregateVersionGraterThan(PAYMENT_TABLE, record.aggregateId, record.aggregateVersion - 1)
             .any { it.id == record.id && it.payload == record.payload }
     }
 
