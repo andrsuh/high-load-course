@@ -23,11 +23,13 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentService: PaymentService
 
-    suspend fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long, createdAt: Long) {
+    suspend fun processPayment(
+        orderId: UUID, amount: Int, paymentId: UUID, deadline: Long, createdAt: Long, onFirstAttempt: () -> Unit,
+    ) {
         val createdEvent = withContext(Dispatchers.IO) {
             paymentESService.create { it.create(paymentId, orderId, amount) }
         }
         logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-        paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+        paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline, onFirstAttempt)
     }
 }

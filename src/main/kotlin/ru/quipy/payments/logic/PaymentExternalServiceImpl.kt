@@ -10,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
@@ -50,7 +51,7 @@ class PaymentExternalSystemAdapterImpl(
     private val meterRegistry: MeterRegistry,
     connectTimeoutMillis: Long,
     writeTimeoutMillis: Long,
-    private val readTimeoutMillis: Long,
+    readTimeoutMillis: Long,
     private val providerAttemptTimeout: Duration?,
     useAsyncHttp: Boolean,
 ) : PaymentExternalSystemAdapter {
@@ -70,8 +71,11 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimiter = SlidingWindowRateLimiter(
         rate = rateLimitPerSec.toLong(),
         window = Duration.ofSeconds(1),
+        smoothStarts = !useAsyncHttp,
     )
+    private val concurrentRequests = Semaphore(parallelRequests)
     private val metricTags = Tags.of("service", serviceName, "account", accountName)
+    private val starts = meterRegistry.counter("payment.provider.starts", metricTags)
     private val retries = meterRegistry.counter("payment.provider.retries", metricTags)
     private val phaseTimers = Phase.entries.associateWith { phase ->
         Outcome.entries.associateWith { outcome ->
@@ -102,7 +106,8 @@ class PaymentExternalSystemAdapterImpl(
         paymentId: UUID,
         amount: Int,
         paymentStartedAt: Long,
-        deadline: Long
+        deadline: Long,
+        onFirstAttempt: () -> Unit,
     ) {
         val transactionId = UUID.randomUUID()
 
@@ -126,10 +131,12 @@ class PaymentExternalSystemAdapterImpl(
 
             for (attempt in 1..maxAttempts) {
                 val response = if (asyncClient != null) {
-                    executeAttempt(deadline, attempt) { budget -> sendAsync(asyncClient, request, budget) }
+                    executeAttempt(deadline, attempt, onFirstAttempt) { budget ->
+                        sendAsync(asyncClient, request, budget)
+                    }
                 } else {
                     withContext(Dispatchers.IO) {
-                        executeAttempt(deadline, attempt) { budget ->
+                        executeAttempt(deadline, attempt, onFirstAttempt) { budget ->
                             requireNotNull(client).newCall(request).run {
                                 timeout().timeout(budget, TimeUnit.MILLISECONDS)
                                 execute().use { it.code to it.body?.string() }
@@ -188,25 +195,38 @@ class PaymentExternalSystemAdapterImpl(
     private suspend fun executeAttempt(
         deadline: Long,
         attempt: Int,
+        onFirstAttempt: () -> Unit,
         send: suspend (Long) -> Pair<Int, String?>,
     ): Pair<Int, String?>? {
-        if (!rateLimiter.acquireBefore(deadline)) return null
-        val callBudget = deadline - now()
-        if (callBudget <= 0) return null
-        if (attempt > 1) retries.increment()
-        return send(callBudget)
+        val waitBudget = deadline - now()
+        if (waitBudget <= 0) return null
+        var acquired = false
+        try {
+            val ready = withTimeoutOrNull(waitBudget) {
+                concurrentRequests.acquire()
+                acquired = true
+                rateLimiter.acquireBefore(deadline)
+            }
+            if (ready != true) return null
+            val callBudget = deadline - now()
+            if (callBudget <= 0) return null
+            if (attempt > 1) retries.increment() else onFirstAttempt()
+            starts.increment()
+            return send(callBudget)
+        } finally {
+            if (acquired) concurrentRequests.release()
+        }
     }
 
     private suspend fun sendAsync(client: HttpClient, request: Request, callBudget: Long): Pair<Int, String> {
-        val timeoutMillis = if (readTimeoutMillis > 0) minOf(readTimeoutMillis, callBudget) else callBudget
         val httpRequest = HttpRequest.newBuilder(request.url.toUri())
-            .timeout(Duration.ofMillis(timeoutMillis))
+            .timeout(Duration.ofMillis(callBudget))
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
         val timer = Timer.start(meterRegistry)
         val response = try {
             // Bound the response body as well as the headers and cancel the exchange on timeout.
-            withTimeoutOrNull(timeoutMillis) {
+            withTimeoutOrNull(callBudget) {
                 client.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofString()).await()
             } ?: throw HttpTimeoutException("Payment provider response timed out")
         } catch (e: IOException) {

@@ -1,26 +1,23 @@
 package ru.quipy.apigateway
 
+import io.micrometer.core.instrument.MeterRegistry
 import jakarta.annotation.PreDestroy
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Component
-import ru.quipy.common.utils.TokenBucketRateLimiter
 import ru.quipy.payments.logic.PaymentExternalSystemAdapter
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @Component
 class PaymentRequestQueue(
     paymentAccounts: List<PaymentExternalSystemAdapter>,
+    meterRegistry: MeterRegistry,
     @Value("\${payment.queue.max-pending:0}")
     configuredMaxPending: Int,
     @Value("\${payment.queue.deadline-admission-enabled:true}")
@@ -37,52 +34,48 @@ class PaymentRequestQueue(
     }
 
     private val accountRatePerSecond = paymentAccounts.minOf { it.rateLimitPerSecond() }
-    private val dispatchRatePerSecond = accountRatePerSecond
-    private val workerCount = paymentAccounts.minOf { it.parallelism() }
-    private val tokenCapacity = 1 + (dispatchRatePerSecond - 1) / 200
     private val processingBudgetMillis = configuredAdmissionProcessingBudgetMillis.takeIf { it > 0 }
         ?: paymentAccounts.minOf { it.averageProcessingTime().toMillis() }
     private val maxPending = configuredMaxPending.takeIf { it > 0 } ?: DEFAULT_MAX_PENDING
+    private val maxActive = paymentAccounts.minOf { it.parallelism() }.toLong() + maxPending
 
     private val logger = LoggerFactory.getLogger(PaymentRequestQueue::class.java)
     private val pendingStarts = AtomicInteger()
-    private val waiting = Channel<PendingPayment>(maxPending)
-    private val workerSlots = Semaphore(workerCount)
+    private val activePayments = AtomicInteger()
+    private var accepting = true
     private val jobs = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.Default + jobs + CoroutineExceptionHandler { _, error ->
         logger.error("Payment processing failed", error)
     })
-    private val tokenBucket = TokenBucketRateLimiter(
-        rate = dispatchRatePerSecond,
-        bucketMaxCapacity = tokenCapacity,
-        window = 1,
-        timeUnit = TimeUnit.SECONDS,
-    )
 
     init {
+        meterRegistry.gauge("payment.queue.pending.starts", pendingStarts)
+        meterRegistry.gauge("payment.queue.active", activePayments)
         logger.info(
-            "Payment scheduler: workers={}, accountRateLimitPerSecond={}, dispatchRatePerSecond={}, tokenCapacity={}, maxPending={}, deadlineAdmissionEnabled={}, admissionProcessingBudgetMillis={}",
-            workerCount, accountRatePerSecond, dispatchRatePerSecond, tokenCapacity, maxPending,
-            deadlineAdmissionEnabled, processingBudgetMillis,
+            "Payment scheduler: accountRateLimitPerSecond={}, maxActive={}, maxPending={}, deadlineAdmissionEnabled={}, admissionProcessingBudgetMillis={}",
+            accountRatePerSecond, maxActive, maxPending, deadlineAdmissionEnabled, processingBudgetMillis,
         )
     }
 
-    private val dispatcher = scope.launch { dispatchLoop() }
-
-    fun submit(deadline: Long, action: suspend (Long) -> Unit): Admission {
+    @Synchronized
+    fun submit(deadline: Long, action: suspend (Long, () -> Unit) -> Unit): Admission {
         val receivedAt = System.currentTimeMillis()
-
-        while (true) {
-            val startsAhead = pendingStarts.get()
-            if (!canStartBeforeDeadline(receivedAt, deadline, startsAhead)) {
-                return rejected(receivedAt, deadline)
-            }
-            if (pendingStarts.compareAndSet(startsAhead, startsAhead + 1)) break
+        val startsAhead = pendingStarts.get()
+        if (!accepting || activePayments.get() >= maxActive || startsAhead >= maxPending ||
+            !canStartBeforeDeadline(receivedAt, deadline, startsAhead)
+        ) {
+            return rejected(receivedAt, deadline)
         }
 
-        if (waiting.trySend(PendingPayment(receivedAt, action)).isFailure) {
-            pendingStarts.decrementAndGet()
-            return rejected(receivedAt, deadline)
+        pendingStarts.incrementAndGet()
+        activePayments.incrementAndGet()
+        val pending = AtomicBoolean(true)
+        val leavePending: () -> Unit = {
+            if (pending.getAndSet(false)) pendingStarts.decrementAndGet()
+        }
+        scope.launch { action(receivedAt, leavePending) }.invokeOnCompletion {
+            leavePending()
+            activePayments.decrementAndGet()
         }
         return Admission.Accepted(receivedAt)
     }
@@ -97,36 +90,14 @@ class PaymentRequestQueue(
 
     private fun canStartBeforeDeadline(receivedAt: Long, deadline: Long, startsAhead: Int): Boolean {
         if (!deadlineAdmissionEnabled) return true
-        val queuedStartDelayMillis = tokenBucket.estimateDelayMillis(startsAhead + 1)
+        val queuedStartDelayMillis = (startsAhead * 1_000L + accountRatePerSecond - 1) / accountRatePerSecond
         return queuedStartDelayMillis + processingBudgetMillis + deadlineSafetyMarginMillis < deadline - receivedAt
     }
 
-    private suspend fun dispatchLoop() {
-        for (payment in waiting) {
-            workerSlots.acquire()
-            try {
-                while (!tokenBucket.tick()) {
-                    delay(maxOf(1L, tokenBucket.estimateDelayMillis(1)))
-                }
-            } catch (e: CancellationException) {
-                workerSlots.release()
-                throw e
-            }
-            pendingStarts.decrementAndGet()
-            scope.launch {
-                try {
-                    payment.action(payment.receivedAt)
-                } finally {
-                    workerSlots.release()
-                }
-            }
-        }
-    }
-
     @PreDestroy
+    @Synchronized
     fun shutdown() {
-        waiting.cancel()
-        dispatcher.cancel()
+        accepting = false
         jobs.complete()
     }
 
@@ -134,11 +105,6 @@ class PaymentRequestQueue(
         data class Accepted(val receivedAt: Long) : Admission
         data object Rejected : Admission
     }
-
-    private data class PendingPayment(
-        val receivedAt: Long,
-        val action: suspend (Long) -> Unit,
-    )
 
     private companion object {
         const val DEFAULT_MAX_PENDING = 10_000
