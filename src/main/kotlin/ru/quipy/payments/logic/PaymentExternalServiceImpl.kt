@@ -1,102 +1,103 @@
 package ru.quipy.payments.logic
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.module.kotlin.registerKotlinModule
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
-import org.slf4j.LoggerFactory
+import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.Timer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.reactor.awaitSingle
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import reactor.netty.http.client.HttpClient
+import ru.quipy.common.utils.LeakingBucketRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
-import java.net.SocketTimeoutException
 import java.time.Duration
-import java.util.*
+import java.util.UUID
 
+internal const val RESULT_RESERVE_MILLIS = 300L
+private const val TARGET_RPS = 1_000
 
-// Advice: always treat time as a Duration
 class PaymentExternalSystemAdapterImpl(
-    private val properties: PaymentAccountProperties,
+    override val properties: PaymentAccountProperties,
     private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
-    private val paymentProviderHostPort: String,
-    private val token: String,
+    private val client: HttpClient,
+    private val endpoint: String,
+    private val mapper: ObjectMapper,
+    private val meterRegistry: MeterRegistry,
 ) : PaymentExternalSystemAdapter {
-
-    companion object {
-        val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
-
-        val emptyBody = RequestBody.create(null, ByteArray(0))
-        val mapper = ObjectMapper().registerKotlinModule()
-    }
-
     private val serviceName = properties.serviceName
     private val accountName = properties.accountName
-    private val requestAverageProcessingTime = properties.averageProcessingTime
-    private val rateLimitPerSec = properties.rateLimitPerSec
-    private val parallelRequests = properties.parallelRequests
+    private val rate = minOf(TARGET_RPS, properties.rateLimitPerSec)
+    private val rateLimiter = LeakingBucketRateLimiter(
+        rate.toLong(), Duration.ofSeconds(1), (properties.rateLimitPerSec - rate).coerceAtLeast(1)
+    )
 
-    private val client = OkHttpClient.Builder().build()
-
-    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        logger.warn("[$accountName] Submitting payment request for payment $paymentId")
-
+    override suspend fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         val transactionId = UUID.randomUUID()
-
-        // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
-        // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
+        val submittedAt = now()
         paymentESService.update(paymentId) {
-            it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+            it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
         }
 
-        logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
-
+        val sendDeadline = deadline - RESULT_RESERVE_MILLIS
+        var timer: Timer.Sample? = null
+        var outcome = "cancelled"
         try {
-            val request = Request.Builder().run {
-                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount")
-                post(emptyBody)
-            }.build()
-
-            client.newCall(request).execute().use { response ->
-                val body = try {
-                    mapper.readValue(response.body?.string(), ExternalSysResponse::class.java)
-                } catch (e: Exception) {
-                    logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.code}, reason: ${response.body?.string()}")
-                    ExternalSysResponse(transactionId.toString(), paymentId.toString(),false, e.message)
-                }
-
-                logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
-
-                // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
-                // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
+            outcome = withTimeoutOrNull(sendDeadline - now()) {
+                rateLimiter.acquire()
+                val remaining = sendDeadline - now()
+                if (remaining <= 0) return@withTimeoutOrNull "not_sent"
+                timer = Timer.start()
+                sendPayment(paymentId, transactionId, amount, Duration.ofMillis(remaining))
+            } ?: if (timer == null) "not_sent" else "client_timeout"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            outcome = "transport_error"
+        } finally {
+            val success = outcome == "success"
+            timer?.let {
+                val tags = arrayOf("service", serviceName, "account", accountName, "outcome", outcome)
+                it.stop(meterRegistry.timer("shop.payment.provider.call", *tags))
+                meterRegistry.counter("shop.payment.provider.calls", *tags).increment()
+            }
+            meterRegistry.counter(
+                "shop.payment.attempts", "service", serviceName, "account", accountName,
+                "result", if (success) "success" else "failed", "attempts", if (timer == null) "0" else "1"
+            ).increment()
+            withContext(NonCancellable) {
                 paymentESService.update(paymentId) {
-                    it.logProcessing(body.result, now(), transactionId, reason = body.message)
+                    it.logProcessing(success, now(), transactionId, reason = outcome.takeUnless { success })
                 }
             }
-        } catch (e: Exception) {
-            when (e) {
-                is SocketTimeoutException -> {
-                    logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
-                    }
-                }
+        }
+    }
 
-                else -> {
-                    logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = e.message)
-                    }
-                }
+    private suspend fun sendPayment(paymentId: UUID, transactionId: UUID, amount: Int, timeout: Duration): String {
+        val (status, payload) = client.post()
+            .uri("$endpoint&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$timeout")
+            .responseSingle { res, body ->
+                body.asString().defaultIfEmpty("").map { res.status().code() to it }
             }
+            .awaitSingle()
+
+        val response = runCatching { mapper.readValue(payload, ExternalSysResponse::class.java) }.getOrNull()
+        return when {
+            status == 408 || response?.message == "Timeout" -> "provider_timeout"
+            status == 429 -> "rate_limited"
+            status == 509 -> "parallel_limited"
+            response == null || response.paymentId != paymentId.toString() ||
+                response.transactionId != transactionId.toString() -> "invalid_response"
+            status in 200..299 && response.result -> "success"
+            response.message == "Temporary error" -> "temporary_error"
+            else -> "rejected"
         }
     }
 
     override fun price() = properties.price
-
     override fun isEnabled() = properties.enabled
-
     override fun name() = properties.accountName
-
 }
 
-public fun now() = System.currentTimeMillis()
+fun now() = System.currentTimeMillis()

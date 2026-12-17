@@ -1,55 +1,58 @@
 package ru.quipy.payments.logic
 
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
-import org.springframework.beans.factory.annotation.Autowired
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
-import ru.quipy.common.utils.NamedThreadFactory
+import ru.quipy.apigateway.APIController.Order
+import ru.quipy.apigateway.APIController.OrderStatus
 import ru.quipy.core.EventSourcingService
+import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.api.PaymentAggregate
-import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
+import java.util.UUID
+import kotlin.math.ceil
 
 @Service
-class OrderPayer {
+class OrderPayer(
+    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentService: PaymentService,
+    private val orderRepository: OrderRepository,
+    paymentAccounts: List<PaymentExternalSystemAdapter>,
+) {
+    private val accounts = paymentAccounts.map { it.properties }.also { accounts ->
+        require(accounts.isNotEmpty())
+        require(accounts.all { it.rateLimitPerSec > 0 && it.parallelRequests > 0 })
+    }
+    private val pending = Semaphore(accounts.minOf { it.parallelRequests })
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val retryAfterMillis = ceil(1_000.0 / accounts.minOf { it.rateLimitPerSec }).toLong()
 
-    companion object {
-        val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
+    suspend fun processPayment(order: Order, paymentId: UUID, deadline: Long, receipt: Deferred<Boolean>): Long? {
+        val createdAt = now()
+        if (deadline <= createdAt + RESULT_RESERVE_MILLIS || !pending.tryAcquire()) return null
+
+        var job: Job? = null
+        try {
+            withContext(Dispatchers.IO) {
+                paymentESService.create { it.create(paymentId, order.id, order.price) }
+            }
+            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+            job = scope.launch {
+                val delivered = withTimeoutOrNull(deadline - now()) { receipt.await() }
+                if (delivered == true) {
+                    paymentService.submitPaymentRequest(paymentId, order.price, createdAt, deadline)
+                } else {
+                    paymentESService.update(paymentId) { it.logProcessing(false, now(), reason = "not_sent") }
+                }
+            }
+            return createdAt
+        } finally {
+            job?.invokeOnCompletion { pending.release() } ?: pending.release()
+        }
     }
 
-    @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
-
-    @Autowired
-    private lateinit var paymentService: PaymentService
-
-    private val paymentExecutor = ThreadPoolExecutor(
-        16,
-        16,
-        0L,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(8_000),
-        NamedThreadFactory("payment-submission-executor"),
-        CallerBlockingRejectedExecutionHandler()
-    )
-
-    fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
-        val createdAt = System.currentTimeMillis()
-        paymentExecutor.submit {
-            val createdEvent = paymentESService.create {
-                it.create(
-                    paymentId,
-                    orderId,
-                    amount
-                )
-            }
-            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-        }
-        return createdAt
+    @PreDestroy
+    fun shutdown() {
+        runBlocking { scope.coroutineContext.job.cancelAndJoin() }
     }
 }

@@ -1,37 +1,50 @@
 package ru.quipy.common.utils
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Duration
-import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
+import kotlin.math.ceil
+import kotlin.time.Duration.Companion.nanoseconds
 
 class LeakingBucketRateLimiter(
-    private val rate: Long,
-    private val window: Duration,
+    rate: Long,
+    window: Duration,
     bucketSize: Int,
 ) : RateLimiter {
-    private val rateLimiterScope = CoroutineScope(Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-    private val queue = LinkedBlockingQueue<Int>(bucketSize)
-
-    override fun tick(): Boolean {
-        return queue.offer(1)
+    init {
+        require(rate > 0 && !window.isNegative && !window.isZero && bucketSize > 0)
     }
 
-    private val releaseJob = rateLimiterScope.launch {
-        while (true) {
-            delay(window.toMillis())
-            for (i in 0..rate) {
-                queue.poll()
-            }
-        }
-    }.invokeOnCompletion { th -> if (th != null) logger.error("Rate limiter release job completed", th) }
+    private val intervalNanos = ceil(window.toNanos().toDouble() / rate).toLong()
+    private val capacityDelayNanos = (bucketSize - 1L) * intervalNanos
+    private val queue = Mutex()
+    private var nextPermitAt = System.nanoTime()
 
-    companion object {
-        private val logger: Logger = LoggerFactory.getLogger(LeakingBucketRateLimiter::class.java)
+    override fun tick() = tick(Duration.ofNanos(capacityDelayNanos))
+
+    @Synchronized
+    fun tick(maxWait: Duration): Boolean {
+        val now = System.nanoTime()
+        val wait = (nextPermitAt - now).coerceAtLeast(0)
+        if (wait > minOf(maxWait.toNanos(), capacityDelayNanos)) return false
+        nextPermitAt = now + wait + intervalNanos
+        return true
+    }
+
+    suspend fun acquire() = queue.withLock {
+        while (true) {
+            val wait = tryAcquire(System.nanoTime())
+            if (wait == 0L) return@withLock
+            delay(wait.nanoseconds)
+        }
+    }
+
+    @Synchronized
+    internal fun tryAcquire(now: Long): Long {
+        val wait = nextPermitAt - now
+        if (wait > 0) return wait
+        nextPermitAt = now + wait.coerceAtLeast(-capacityDelayNanos) + intervalNanos
+        return 0
     }
 }
