@@ -3563,7 +3563,7 @@
               },
               "editorMode": "code",
               "exemplar": true,
-              "expr": "sum by (account, reason) (rate(payment_external_retries_total{account=\"acc-9\"}[1m]))",
+              "expr": "sum by (account, reason) (rate(payment_external_retries_total{account=\"acc-12\"}[1m]))",
               "interval": "",
               "legendFormat": "{{reason}}",
               "range": true,
@@ -3627,7 +3627,7 @@
                 "uid": "PBFA97CFB590B2093"
               },
               "editorMode": "code",
-              "expr": "sum by (reason) (increase(payment_external_retries_total{account=\"acc-9\"}[$__range]))",
+              "expr": "sum by (reason) (increase(payment_external_retries_total{account=\"acc-12\"}[$__range]))",
               "instant": false,
               "legendFormat": "{{reason}}",
               "range": true,
@@ -3722,7 +3722,7 @@
               },
               "editorMode": "code",
               "exemplar": true,
-              "expr": "payment_external_call_seconds{account=\"acc-9\",quantile=~\"0.5|0.8|0.99\"}",
+              "expr": "payment_external_call_seconds{account=\"acc-12\",quantile=~\"0.5|0.8|0.99\"}",
               "interval": "",
               "legendFormat": "q{{quantile}}",
               "range": true,
@@ -3817,7 +3817,7 @@
               },
               "editorMode": "code",
               "exemplar": true,
-              "expr": "rate(payment_external_call_seconds_sum{account=\"acc-9\"}[1m]) / rate(payment_external_call_seconds_count{account=\"acc-9\"}[1m])",
+              "expr": "rate(payment_external_call_seconds_sum{account=\"acc-12\"}[1m]) / rate(payment_external_call_seconds_count{account=\"acc-12\"}[1m])",
               "interval": "",
               "legendFormat": "avg",
               "range": true,
@@ -3826,9 +3826,115 @@
           ],
           "title": "Payment external call duration (avg)",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "linear",
+                "lineWidth": 1,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 24
+          },
+          "id": 114,
+          "options": {
+            "legend": {
+              "calcs": [],
+              "displayMode": "table",
+              "placement": "right",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          },
+          "pluginVersion": "11.4.0",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "PBFA97CFB590B2093"
+              },
+              "editorMode": "code",
+              "exemplar": true,
+              "expr": "payment_window_active{account=\"acc-12\"}",
+              "interval": "",
+              "legendFormat": "active",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "PBFA97CFB590B2093"
+              },
+              "editorMode": "code",
+              "exemplar": true,
+              "expr": "payment_window_waiting{account=\"acc-12\"}",
+              "interval": "",
+              "legendFormat": "waiting",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Async window (acc-12)",
+          "type": "timeseries"
         }
       ],
-      "title": "Payments (acc-9)",
+      "title": "Payments (acc-12)",
       "type": "row"
     }
   ],

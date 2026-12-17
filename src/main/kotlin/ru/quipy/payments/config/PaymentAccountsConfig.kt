@@ -21,9 +21,10 @@ import java.net.http.HttpResponse
 import java.util.*
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import kotlin.math.ceil
 
 
 @Configuration
@@ -34,6 +35,10 @@ class PaymentAccountsConfig {
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())
 
         private const val executorStackSizeBytes = 256L * 1024
+
+        private const val executorPoolSize = 64
+        private const val callbackPoolSize = 32
+        private const val executorQueueCapacity = 50_000
     }
 
     @Value("\${payment.hostPort}")
@@ -69,22 +74,16 @@ class PaymentAccountsConfig {
     }
 
     @Bean
-    fun paymentExecutor(
-        accountProperties: List<PaymentAccountProperties>,
-        meterRegistry: MeterRegistry
-    ): ExecutorService {
-        val poolSize = accountProperties.sumOf {
-            ceil(it.rateLimitPerSec * it.averageProcessingTime.toMillis() / 1000.0).toInt()
-        }.coerceAtLeast(1)
-        println("Payment executor pool size: $poolSize")
+    fun paymentExecutor(meterRegistry: MeterRegistry): ExecutorService {
+        println("Payment executor pool size: $executorPoolSize, queue capacity: $executorQueueCapacity")
         return ExecutorServiceMetrics.monitor(
             meterRegistry,
             ThreadPoolExecutor(
-                poolSize,
-                poolSize,
+                executorPoolSize,
+                executorPoolSize,
                 0L,
                 TimeUnit.MILLISECONDS,
-                LinkedBlockingQueue(poolSize),
+                LinkedBlockingQueue(executorQueueCapacity),
                 NamedThreadFactory("payment-submission-executor", executorStackSizeBytes),
                 CallerBlockingRejectedExecutionHandler()
             ),
@@ -93,11 +92,34 @@ class PaymentAccountsConfig {
     }
 
     @Bean
+    fun paymentRetryScheduler(): ScheduledExecutorService {
+        return ScheduledThreadPoolExecutor(2, NamedThreadFactory("payment-retry-scheduler", executorStackSizeBytes))
+    }
+
+    @Bean
+    fun paymentCallbackExecutor(meterRegistry: MeterRegistry): ExecutorService {
+        return ExecutorServiceMetrics.monitor(
+            meterRegistry,
+            ThreadPoolExecutor(
+                callbackPoolSize,
+                callbackPoolSize,
+                0L,
+                TimeUnit.MILLISECONDS,
+                LinkedBlockingQueue(),
+                NamedThreadFactory("payment-callback-executor", executorStackSizeBytes)
+            ),
+            "payment-callback-executor",
+        )
+    }
+
+    @Bean
     fun accountAdapters(
         accountProperties: List<PaymentAccountProperties>,
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
-        timeouts: PaymentTimeoutProperties
+        timeouts: PaymentTimeoutProperties,
+        paymentRetryScheduler: ScheduledExecutorService,
+        paymentCallbackExecutor: ExecutorService,
     ): List<PaymentExternalSystemAdapter> {
         return accountProperties.map {
             PaymentExternalSystemAdapterImpl(
@@ -106,7 +128,9 @@ class PaymentAccountsConfig {
                 paymentProviderHostPort,
                 token,
                 meterRegistry,
-                timeouts
+                timeouts,
+                paymentRetryScheduler,
+                paymentCallbackExecutor
             )
         }
     }
