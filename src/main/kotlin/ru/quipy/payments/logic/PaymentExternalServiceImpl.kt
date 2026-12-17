@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.Tags
 import io.micrometer.core.instrument.Timer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.sync.Semaphore
@@ -54,6 +55,7 @@ class PaymentExternalSystemAdapterImpl(
     readTimeoutMillis: Long,
     private val providerAttemptTimeout: Duration?,
     useAsyncHttp: Boolean,
+    dispatchRatePerSecond: Int? = null,
 ) : PaymentExternalSystemAdapter {
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
@@ -72,6 +74,7 @@ class PaymentExternalSystemAdapterImpl(
         rate = rateLimitPerSec.toLong(),
         window = Duration.ofSeconds(1),
         smoothStarts = !useAsyncHttp,
+        dispatchRatePerSecond = dispatchRatePerSecond,
     )
     private val concurrentRequests = Semaphore(parallelRequests)
     private val metricTags = Tags.of("service", serviceName, "account", accountName)
@@ -90,6 +93,7 @@ class PaymentExternalSystemAdapterImpl(
     }
     private val asyncClient = if (useAsyncHttp) {
         HttpClient.newBuilder().apply {
+            executor(Dispatchers.Default.asExecutor())
             if (connectTimeoutMillis > 0) connectTimeout(Duration.ofMillis(connectTimeoutMillis))
         }.build()
     } else null

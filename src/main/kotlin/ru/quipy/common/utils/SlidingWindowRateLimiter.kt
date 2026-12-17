@@ -2,6 +2,7 @@ package ru.quipy.common.utils
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 
@@ -9,10 +10,12 @@ class SlidingWindowRateLimiter(
     private val rate: Long,
     window: Duration,
     smoothStarts: Boolean = false,
+    dispatchRatePerSecond: Int? = null,
+    private val nanoTime: () -> Long = System::nanoTime,
 ) : RateLimiter {
     private val windowNanos = window.toNanos()
     private val starts = ArrayDeque<Long>()
-    private val waiters = Mutex()
+    private val mutex = Mutex()
 
     init {
         require(rate > 0 && windowNanos > 0)
@@ -20,11 +23,23 @@ class SlidingWindowRateLimiter(
 
     private val spacingNanos = if (smoothStarts) windowNanos / rate else 0L
 
-    override fun tick() = tryAcquire() == 0L
+    // Up to 10 ms of credit lets a delayed coroutine catch up without a one-second burst.
+    private val pacer = dispatchRatePerSecond?.let {
+        TokenBucketRateLimiter(it, maxOf(1, it / 100), 1, TimeUnit.SECONDS, nanoTime)
+    }
+
+    override fun tick(): Boolean {
+        if (!mutex.tryLock()) return false
+        try {
+            return tryAcquire() == 0L
+        } finally {
+            mutex.unlock()
+        }
+    }
 
     suspend fun acquireBefore(deadline: Long): Boolean {
-        waiters.lock()
-        try {
+        // Only the first waiter sets a timer. Others suspend in FIFO order, without blocking threads.
+        mutex.withLock {
             while (true) {
                 val remainingMillis = deadline - System.currentTimeMillis()
                 if (remainingMillis <= 0) return false
@@ -34,14 +49,11 @@ class SlidingWindowRateLimiter(
                 if (waitMillis >= remainingMillis) return false
                 delay(waitMillis)
             }
-        } finally {
-            waiters.unlock()
         }
     }
 
-    @Synchronized
     private fun tryAcquire(): Long {
-        val now = System.nanoTime()
+        val now = nanoTime()
         while (starts.isNotEmpty() && now - starts.first() >= windowNanos) {
             starts.removeFirst()
         }
@@ -51,6 +63,9 @@ class SlidingWindowRateLimiter(
         val lastStart = starts.lastOrNull()
         if (lastStart != null && now - lastStart < spacingNanos) {
             return spacingNanos - (now - lastStart)
+        }
+        if (pacer != null && !pacer.tick()) {
+            return TimeUnit.MILLISECONDS.toNanos(pacer.estimateDelayMillis(1).coerceAtLeast(1))
         }
         starts.addLast(now)
         return 0
